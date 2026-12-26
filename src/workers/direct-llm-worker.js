@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DEFAULT_POLICY, createWorkerResult } from "../contracts.js";
+import { DEFAULT_POLICY, TaskSource, createWorkerResult } from "../contracts.js";
+import { sanitizeUntrustedText } from "../engine/prompt-guard.js";
 import { checkPathPolicy, isPathInsideRoot, normalizeRepoRelPath } from "../engine/verifier.js";
 import { WorkerAdapter } from "./worker-adapter.js";
 
@@ -53,6 +54,12 @@ async function readContextFile(worktreePath, relPath) {
 }
 
 function buildPrompt({ task, targetContents, testContent, attempt, feedback }) {
+  const rawDescription = task.description || "N/A";
+  const safeDescription =
+    task.source && task.source !== TaskSource.NODE_TEST
+      ? sanitizeUntrustedText(rawDescription, { maxChars: 4000 })
+      : sanitizeUntrustedText(rawDescription, { maxChars: 1500 });
+
   const sections = [
     "You are a disciplined software maintenance engineer working inside an isolated git worktree.",
     "Fix ONLY the root cause of the failing tests with the smallest possible safe edit.",
@@ -64,10 +71,12 @@ function buildPrompt({ task, targetContents, testContent, attempt, feedback }) {
     "- If the task cannot be safely fixed from the provided context, set abstain=true and explain why.",
     "",
     `TASK: ${task.title}`,
-    `DESCRIPTION: ${task.description || "N/A"}`,
+    `DESCRIPTION:\n${safeDescription}`,
     "",
-    "FAILING TEST OUTPUT:",
-    task.failureOutput || "(none)",
+    "FAILING TEST / ISSUE CONTEXT:",
+    task.source && task.source !== TaskSource.NODE_TEST
+      ? sanitizeUntrustedText(task.failureOutput || "(none)", { maxChars: 4000 })
+      : task.failureOutput || "(none)",
     ""
   ];
 
