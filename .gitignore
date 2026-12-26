@@ -3,3 +3,6 @@
 .omega/
 *.log
 .DS_Store
+.worktrees/
+runs/
+reports/
