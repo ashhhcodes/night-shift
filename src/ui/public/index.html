@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Night Shift — Control Tower</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">NS</div>
+        <div>
+          <h1 class="brand-title">Night Shift Control Tower</h1>
+          <p class="brand-sub">Crash-safe autonomous repository maintainer</p>
+        </div>
+      </div>
+
+      <div class="topbar-meta">
+        <span class="pill pill-safe" id="bind-badge">Read-Only · 127.0.0.1</span>
+        <span class="pill pill-muted" id="target-badge">Target: checking…</span>
+        <button class="btn btn-primary" id="toggle-dryrun-btn" type="button">
+          Run Dry-Run Scan
+        </button>
+      </div>
+    </header>
+
+    <section class="dryrun-drawer hidden" id="dryrun-drawer" aria-label="Dry-Run Scanner Drawer">
+      <div class="drawer-header">
+        <div>
+          <h2 class="drawer-title">Read-Only Discovery Dry-Run (0 API tokens)</h2>
+          <p class="drawer-sub">
+            Executes <code>--dry-run</code> against the configured target repository only. No files are modified, no branches are created, and no paid LLM APIs are called.
+          </p>
+        </div>
+        <button class="btn btn-ghost" id="close-dryrun-btn" type="button">Close</button>
+      </div>
+
+      <div class="drawer-controls">
+        <fieldset class="source-fieldset">
+          <legend>Sources</legend>
+          <label class="checkbox-label">
+            <input type="checkbox" value="local_test" checked />
+            <span>local_test</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" value="github_issue" />
+            <span>github_issue</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" value="sonarqube" />
+            <span>sonarqube</span>
+          </label>
+        </fieldset>
+        <div class="drawer-actions">
+          <button class="btn btn-primary" id="start-dryrun-btn" type="button">Start Dry-Run</button>
+          <button class="btn btn-ghost" id="stop-dryrun-btn" type="button" disabled>Disconnect</button>
+          <span class="pill pill-muted" id="dryrun-status-pill">Idle</span>
+        </div>
+      </div>
+
+      <pre class="console-output" id="dryrun-console" aria-live="polite">Ready. Choose scanner sources and click "Start Dry-Run".</pre>
+    </section>
+
+    <nav class="tabbar" role="tablist" aria-label="Control Tower Sections">
+      <button class="tab active" role="tab" aria-selected="true" data-tab="overview" type="button">
+        Overview
+      </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="traces" type="button">
+        Traces &amp; Recovery
+      </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="evals" type="button">
+        15-Task Eval Explorer
+      </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="diffs" type="button">
+        Read-Only Diffs
+      </button>
+    </nav>
+
+    <main class="workspace">
+      <section class="tab-panel active" id="panel-overview" role="tabpanel"></section>
+      <section class="tab-panel" id="panel-traces" role="tabpanel"></section>
+      <section class="tab-panel" id="panel-evals" role="tabpanel"></section>
+      <section class="tab-panel" id="panel-diffs" role="tabpanel"></section>
+    </main>
+
+    <footer class="footer">
+      <span>Night Shift Local Control Tower · Zero external CDNs · No auto-merge</span>
+      <span id="footer-health">Checking local artifacts…</span>
+    </footer>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>
