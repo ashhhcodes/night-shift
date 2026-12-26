@@ -134,9 +134,13 @@ export function parseTapOutput(tapText, targetRepo) {
   return failures;
 }
 
-async function inferTargetFileFromTest(targetRepo, testFile) {
-  if (!testFile) return null;
+async function inferTargetFilesFromTest(targetRepo, testFile) {
+  const discovered = new Set();
+  if (!testFile) return [];
+
   const fullTestPath = path.resolve(targetRepo, testFile);
+  const directSrcImports = [];
+
   try {
     const content = await fs.promises.readFile(fullTestPath, "utf8");
     const importRegex = /from\s+["'](\.[^"']*?\/src\/[^"']+)["']/g;
@@ -145,21 +149,44 @@ async function inferTargetFileFromTest(targetRepo, testFile) {
       const resolved = path.resolve(path.dirname(fullTestPath), match[1]);
       const rel = normalizeRepoRelPath(path.relative(targetRepo, resolved));
       if (rel.startsWith("src/")) {
-        return rel;
+        discovered.add(rel);
+        directSrcImports.push(resolved);
       }
     }
   } catch {
     // ignore read failure and fall back to naming convention
   }
 
-  const base = path.basename(testFile).replace(/\.(test|spec)\.(js|mjs|cjs|ts)$/i, "");
-  for (const ext of [".js", ".mjs", ".ts"]) {
-    const candidate = `src/${base}${ext}`;
-    if (fs.existsSync(path.resolve(targetRepo, candidate))) {
-      return candidate;
+  // One-hop transitive local imports from discovered src/ files (captures multi-file contracts).
+  for (const srcAbs of directSrcImports) {
+    try {
+      const srcText = await fs.promises.readFile(srcAbs, "utf8");
+      const relRegex = /from\s+["'](\.[^"']+)["']/g;
+      let m;
+      while ((m = relRegex.exec(srcText)) !== null) {
+        const resolved = path.resolve(path.dirname(srcAbs), m[1]);
+        const rel = normalizeRepoRelPath(path.relative(targetRepo, resolved));
+        if (rel.startsWith("src/") && fs.existsSync(resolved)) {
+          discovered.add(rel);
+        }
+      }
+    } catch {
+      // ignore missing/unreadable imported file
     }
   }
-  return null;
+
+  if (discovered.size === 0) {
+    const base = path.basename(testFile).replace(/\.(test|spec)\.(js|mjs|cjs|ts)$/i, "");
+    for (const ext of [".js", ".mjs", ".ts"]) {
+      const candidate = `src/${base}${ext}`;
+      if (fs.existsSync(path.resolve(targetRepo, candidate))) {
+        discovered.add(candidate);
+        break;
+      }
+    }
+  }
+
+  return [...discovered];
 }
 
 async function findRepoTestFiles(targetRepo) {
@@ -221,15 +248,20 @@ export async function scanNodeTests({ targetRepo, timeoutMs = 60_000 }) {
   const grouped = new Map();
 
   for (const failure of rawFailures) {
-    const targetFile =
-      failure.targetFile || (await inferTargetFileFromTest(targetRepo, failure.testFile));
+    const inferredFiles = await inferTargetFilesFromTest(targetRepo, failure.testFile);
+    const targetFiles = [...new Set([failure.targetFile, ...inferredFiles].filter(Boolean))];
+    const targetFile = failure.targetFile || targetFiles[0] || null;
     const groupKey = `${failure.testFile || "unknown"}::${targetFile || failure.title}`;
     if (!grouped.has(groupKey)) {
       grouped.set(groupKey, {
         testFile: failure.testFile,
         targetFile,
+        targetFiles,
         failures: []
       });
+    } else {
+      const existing = grouped.get(groupKey);
+      existing.targetFiles = [...new Set([...existing.targetFiles, ...targetFiles])];
     }
     grouped.get(groupKey).failures.push(failure);
   }
@@ -259,7 +291,11 @@ export async function scanNodeTests({ targetRepo, timeoutMs = 60_000 }) {
         description: `${group.failures.length} failing test(s) in ${group.testFile || "suite"}`,
         testFile: group.testFile,
         targetFile: group.targetFile,
-        targetFiles: group.targetFile ? [group.targetFile] : [],
+        targetFiles: group.targetFiles?.length
+          ? group.targetFiles
+          : group.targetFile
+            ? [group.targetFile]
+            : [],
         failureOutput,
         fingerprint,
         metadata: {
