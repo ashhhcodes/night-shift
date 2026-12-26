@@ -11,6 +11,11 @@ import {
 } from "./contracts.js";
 import { CheckpointStore, writeFileAtomic } from "./engine/checkpoint.js";
 import {
+  CycleDetector,
+  computeWorktreeDiffHash,
+  normalizeErrorSignature
+} from "./engine/cycle-detector.js";
+import {
   cleanupTaskWorktree,
   commitWorktreeChanges,
   createTaskWorktree,
@@ -20,7 +25,9 @@ import {
 } from "./engine/worktree.js";
 import { verifyWorktree } from "./engine/verifier.js";
 import { scanAll } from "./adapters/scanner.js";
+import { publishDraftPr } from "./adapters/github-pr.js";
 import { writeMorningReport } from "./adapters/reporter.js";
+import { CliWorker } from "./workers/cli-worker.js";
 import { DirectLLMWorker } from "./workers/direct-llm-worker.js";
 import { MockWorker } from "./workers/mock-worker.js";
 
@@ -42,7 +49,6 @@ export function parseDotEnv(content) {
     ) {
       value = value.slice(1, -1);
     } else {
-      // Strip inline comment only for unquoted values.
       const commentIdx = value.indexOf(" #");
       if (commentIdx !== -1) {
         value = value.slice(0, commentIdx).trim();
@@ -75,9 +81,12 @@ export function parseCliArgs(argv) {
   const opts = {
     target: null,
     worker: null,
+    sources: null,
     resume: false,
     maxTasks: null,
     dryRun: false,
+    publishPrs: false,
+    dryRunPr: false,
     stateDir: null,
     reportPath: null,
     workerDelayMs: 0
@@ -89,12 +98,18 @@ export function parseCliArgs(argv) {
       opts.target = argv[++i];
     } else if (arg === "--worker" && argv[i + 1]) {
       opts.worker = argv[++i];
+    } else if (arg === "--sources" && argv[i + 1]) {
+      opts.sources = argv[++i];
     } else if (arg === "--resume") {
       opts.resume = true;
     } else if (arg === "--max-tasks" && argv[i + 1]) {
       opts.maxTasks = Number.parseInt(argv[++i], 10);
     } else if (arg === "--dry-run") {
       opts.dryRun = true;
+    } else if (arg === "--publish-prs") {
+      opts.publishPrs = true;
+    } else if (arg === "--dry-run-pr") {
+      opts.dryRunPr = true;
     } else if (arg === "--state-dir" && argv[i + 1]) {
       opts.stateDir = argv[++i];
     } else if (arg === "--report-path" && argv[i + 1]) {
@@ -113,7 +128,12 @@ function createWorker(workerName, { workerDelayMs = 0 } = {}) {
   if (workerName === "direct-gemini") {
     return new DirectLLMWorker();
   }
-  throw new Error(`Unsupported worker adapter: "${workerName}". Expected "direct-gemini" or "mock".`);
+  if (workerName === "cli") {
+    return new CliWorker();
+  }
+  throw new Error(
+    `Unsupported worker adapter: "${workerName}". Expected "direct-gemini", "cli", or "mock".`
+  );
 }
 
 async function recordOmegaMemory({ stateDir, runId, targetRepo, baseCommitSha, counts }) {
@@ -151,6 +171,13 @@ async function recordOmegaMemory({ stateDir, runId, targetRepo, baseCommitSha, c
   await writeFileAtomic(memoryPath, `${JSON.stringify(snapshot, null, 2)}\n`);
 }
 
+function addTokenCounts(a = {}, b = {}) {
+  const input = Number(a?.input || 0) + Number(b?.input || 0);
+  const output = Number(a?.output || 0) + Number(b?.output || 0);
+  const total = Number(a?.total || 0) + Number(b?.total || 0);
+  return { input, output, total };
+}
+
 export async function runNightShift(rawOptions = {}) {
   await loadDotEnv();
   const runStartedAt = Date.now();
@@ -158,6 +185,13 @@ export async function runNightShift(rawOptions = {}) {
     rawOptions.target || process.env.TARGET_REPO_PATH || process.cwd()
   );
   const workerName = rawOptions.worker || process.env.WORKER || "direct-gemini";
+  const sources = rawOptions.sources || process.env.SCAN_SOURCES || "local_test";
+  const publishPrs =
+    Boolean(rawOptions.publishPrs) ||
+    String(process.env.PUBLISH_PRS || "").toLowerCase() === "true";
+  const dryRunPr = Boolean(rawOptions.dryRunPr);
+  const cycleLimit = Number.parseInt(process.env.CYCLE_LIMIT || "", 10) || DEFAULT_POLICY.maxAttempts;
+
   const stateDir = path.resolve(rawOptions.stateDir || path.resolve("runs"));
   const reportPath = rawOptions.reportPath
     ? path.resolve(rawOptions.reportPath)
@@ -168,6 +202,10 @@ export async function runNightShift(rawOptions = {}) {
   const repoInfo = await inspectTargetRepo(targetRepo);
   const repoId = path.basename(repoInfo.repoPath).toLowerCase();
   const worker = createWorker(workerName, { workerDelayMs: rawOptions.workerDelayMs || 0 });
+  const cycleDetector = new CycleDetector({
+    maxRepeats: 2,
+    maxAttempts: Math.max(DEFAULT_POLICY.maxAttempts, cycleLimit)
+  });
 
   const checkpoint = new CheckpointStore(stateDir);
   await checkpoint.load();
@@ -205,7 +243,12 @@ export async function runNightShift(rawOptions = {}) {
       targetRepo: repoInfo.repoPath,
       baseCommitSha: repoInfo.baseCommitSha,
       worker: workerName,
-      model: workerName === "direct-gemini" ? process.env.MODEL_NAME || "gemini-3.5-flash-lite" : "mock-deterministic"
+      model:
+        workerName === "direct-gemini"
+          ? process.env.MODEL_NAME || "gemini-3.5-flash-lite"
+          : workerName === "cli"
+            ? `cli:${process.env.CLI_WORKER_PRESET || "custom"}`
+            : "mock-deterministic"
     });
     await checkpoint.save();
 
@@ -217,17 +260,24 @@ export async function runNightShift(rawOptions = {}) {
         branch: repoInfo.branch,
         baseCommitSha: repoInfo.baseCommitSha,
         worker: workerName,
+        sources,
         resume: Boolean(rawOptions.resume),
-        dryRun: Boolean(rawOptions.dryRun)
+        dryRun: Boolean(rawOptions.dryRun),
+        publishPrs,
+        dryRunPr
       }
     });
 
-    const scanResult = await scanAll({ targetRepo: repoInfo.repoPath });
+    const scanResult = await scanAll({
+      targetRepo: repoInfo.repoPath,
+      sources
+    });
     await trace.append({
       step: "scan_completed",
       outcome: "ok",
       details: {
         discoveredTasks: scanResult.tasks.length,
+        baselinePassingTests: scanResult.baselinePassingTests,
         scannerStatus: scanResult.scannerStatus
       }
     });
@@ -252,16 +302,42 @@ export async function runNightShift(rawOptions = {}) {
           outcome: "skipped",
           details: { idempotencyKey, branchName: existing?.branchName || null }
         });
-        taskResults.push({
+
+        const skippedResult = {
           task,
           skipped: true,
           state: TaskState.PASSED,
           branchName: existing?.branchName || null,
           attempts: existing?.attempts || 0,
-          tokens: existing?.tokens || { input: 0, output: 0, total: 0 },
+          runTokens: { input: 0, output: 0, total: 0 },
+          cumulativeTokens: existing?.tokens || { input: 0, output: 0, total: 0 },
+          tokens: { input: 0, output: 0, total: 0 },
           verification: null,
+          pr: existing?.pr || null,
           reason: "Already passed under idempotency key"
-        });
+        };
+
+        if ((publishPrs || dryRunPr) && !rawOptions.dryRun && !existing?.pr?.url) {
+          const prResult = await publishDraftPr({
+            targetRepo: repoInfo.repoPath,
+            baseBranch: repoInfo.branch,
+            taskResult: skippedResult,
+            dryRunPr
+          });
+          skippedResult.pr = prResult;
+          if (prResult.url) {
+            checkpoint.upsertTaskRecord(idempotencyKey, { pr: prResult });
+            await checkpoint.save();
+          }
+          await trace.append({
+            taskId: task.id,
+            step: "pr_publish",
+            outcome: prResult.published ? "published" : prResult.dryRun ? "dry_run" : "skipped",
+            details: prResult
+          });
+        }
+
+        taskResults.push(skippedResult);
         continue;
       }
 
@@ -272,7 +348,7 @@ export async function runNightShift(rawOptions = {}) {
           taskId: task.id,
           step: "task_dry_run",
           outcome: "skipped",
-          details: { targetFile: task.targetFile, testFile: task.testFile }
+          details: { source: task.source, targetFile: task.targetFile, testFile: task.testFile }
         });
         taskResults.push({
           task,
@@ -280,12 +356,20 @@ export async function runNightShift(rawOptions = {}) {
           state: TaskState.PENDING,
           branchName: null,
           attempts: 0,
+          runTokens: { input: 0, output: 0, total: 0 },
+          cumulativeTokens: { input: 0, output: 0, total: 0 },
           tokens: { input: 0, output: 0, total: 0 },
           verification: null,
           reason: "dry-run"
         });
         continue;
       }
+
+      const priorTokens = checkpoint.getTaskRecord(idempotencyKey)?.tokens || {
+        input: 0,
+        output: 0,
+        total: 0
+      };
 
       let currentState = assertTransition(TaskState.PENDING, TaskState.ISOLATED);
       const { worktreePath, branchName } = await createTaskWorktree({
@@ -314,7 +398,7 @@ export async function runNightShift(rawOptions = {}) {
 
       let lastVerification = null;
       let prevViolationsKey = null;
-      let totalTokens = { input: 0, output: 0, total: 0 };
+      const runTokens = { input: 0, output: 0, total: 0 };
       let finalReason = "";
       let finalSummary = "";
       let attemptsUsed = 0;
@@ -342,9 +426,10 @@ export async function runNightShift(rawOptions = {}) {
           budget: { timeoutMs: 45_000, maxOutputTokens: 4096 }
         });
 
-        totalTokens.input += workerResult.tokens?.input || 0;
-        totalTokens.output += workerResult.tokens?.output || 0;
-        totalTokens.total += workerResult.tokens?.total || 0;
+        runTokens.input += workerResult.tokens?.input || 0;
+        runTokens.output += workerResult.tokens?.output || 0;
+        runTokens.total += workerResult.tokens?.total || 0;
+        const cumulativeTokens = addTokenCounts(priorTokens, runTokens);
 
         await trace.append({
           taskId: task.id,
@@ -372,14 +457,14 @@ export async function runNightShift(rawOptions = {}) {
             worktreePath: null,
             branchName: null,
             lastError: finalReason,
-            tokens: totalTokens
+            tokens: cumulativeTokens
           });
           await checkpoint.save();
           await trace.append({
             taskId: task.id,
             step: "task_finished",
             outcome: currentState,
-            tokens: totalTokens,
+            tokens: runTokens,
             details: { attempt, reason: finalReason }
           });
           break;
@@ -392,7 +477,8 @@ export async function runNightShift(rawOptions = {}) {
         const verification = await verifyWorktree({
           worktreePath,
           task,
-          policy: DEFAULT_POLICY
+          policy: DEFAULT_POLICY,
+          baselinePassingTests: scanResult.baselinePassingTests
         });
         lastVerification = verification;
 
@@ -404,6 +490,7 @@ export async function runNightShift(rawOptions = {}) {
           details: {
             attempt,
             exitCode: verification.exitCode,
+            regressionPassed: verification.regressionPassed,
             changedFiles: verification.changedFiles,
             changedLines: verification.changedLines,
             policyViolations: verification.policyViolations
@@ -429,7 +516,7 @@ export async function runNightShift(rawOptions = {}) {
             worktreePath: null,
             branchName,
             commitSha: commitInfo.sha,
-            tokens: totalTokens,
+            tokens: cumulativeTokens,
             lastError: null
           });
           await checkpoint.save();
@@ -437,8 +524,45 @@ export async function runNightShift(rawOptions = {}) {
             taskId: task.id,
             step: "task_finished",
             outcome: TaskState.PASSED,
-            tokens: totalTokens,
+            tokens: runTokens,
             details: { attempt, branchName, commitSha: commitInfo.sha }
+          });
+          break;
+        }
+
+        // Check cycle / stuck-loop detector before retrying.
+        const diffHash = await computeWorktreeDiffHash(worktreePath);
+        const errorSignature = normalizeErrorSignature(verification);
+        const cycleCheck = cycleDetector.recordAttempt({
+          taskId: task.id,
+          errorSignature,
+          diffHash,
+          tokens: workerResult.tokens?.total || 0
+        });
+
+        if (cycleCheck.stop) {
+          finalReason = cycleCheck.reason;
+          currentState = assertTransition(currentState, TaskState.ESCALATED);
+          await cleanupTaskWorktree({
+            targetRepo: repoInfo.repoPath,
+            worktreePath,
+            branchName,
+            keepBranch: false
+          });
+          checkpoint.upsertTaskRecord(idempotencyKey, {
+            state: currentState,
+            worktreePath: null,
+            branchName: null,
+            lastError: finalReason,
+            tokens: cumulativeTokens
+          });
+          await checkpoint.save();
+          await trace.append({
+            taskId: task.id,
+            step: "cycle_detected",
+            outcome: TaskState.ESCALATED,
+            tokens: runTokens,
+            details: { attempt, code: cycleCheck.code, reason: finalReason }
           });
           break;
         }
@@ -463,31 +587,57 @@ export async function runNightShift(rawOptions = {}) {
             worktreePath: null,
             branchName: null,
             lastError: finalReason,
-            tokens: totalTokens
+            tokens: cumulativeTokens
           });
           await checkpoint.save();
           await trace.append({
             taskId: task.id,
             step: "task_finished",
             outcome: TaskState.ROLLED_BACK,
-            tokens: totalTokens,
+            tokens: runTokens,
             details: { attempt, reason: finalReason }
           });
           break;
         }
       }
 
-      taskResults.push({
+      const cumulativeTokens = addTokenCounts(priorTokens, runTokens);
+      const taskResult = {
         task,
         skipped: false,
         state: currentState,
         branchName: currentState === TaskState.PASSED ? branchName : null,
         attempts: attemptsUsed,
-        tokens: totalTokens,
+        runTokens,
+        cumulativeTokens,
+        tokens: runTokens,
         verification: lastVerification,
+        pr: null,
         summary: finalSummary,
         reason: finalReason
-      });
+      };
+
+      if (currentState === TaskState.PASSED && (publishPrs || dryRunPr)) {
+        const prResult = await publishDraftPr({
+          targetRepo: repoInfo.repoPath,
+          baseBranch: repoInfo.branch,
+          taskResult,
+          dryRunPr
+        });
+        taskResult.pr = prResult;
+        if (prResult.url) {
+          checkpoint.upsertTaskRecord(idempotencyKey, { pr: prResult });
+          await checkpoint.save();
+        }
+        await trace.append({
+          taskId: task.id,
+          step: "pr_publish",
+          outcome: prResult.published ? "published" : prResult.dryRun ? "dry_run" : "skipped",
+          details: prResult
+        });
+      }
+
+      taskResults.push(taskResult);
     }
 
     const counts = { passed: 0, rolled_back: 0, escalated: 0, skipped: 0 };
@@ -508,7 +658,9 @@ export async function runNightShift(rawOptions = {}) {
       modelName:
         workerName === "direct-gemini"
           ? process.env.MODEL_NAME || "gemini-3.5-flash-lite"
-          : "mock-deterministic",
+          : workerName === "cli"
+            ? `cli:${process.env.CLI_WORKER_PRESET || "custom"}`
+            : "mock-deterministic",
       elapsedMs,
       scannerStatus: scanResult.scannerStatus,
       results: taskResults,
