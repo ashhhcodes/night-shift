@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Hygiene check (ensure no .env file is committed)
+        shell: bash
+        run: |
+          if [ -f .env ]; then
+            echo "::error::Committed .env file detected. Remove it and rotate any exposed credentials."
+            exit 1
+          fi
+          echo "No committed .env file found."
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit and integration tests
+        run: npm test
+
+      - name: Offline eval harness smoke check (0 API tokens)
+        run: node evals/run-eval.js --worker mock --label ci-mock-ideal --out-dir evals/results/tmp-ci
