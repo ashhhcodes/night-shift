@@ -21,8 +21,18 @@ async function initTempRepo() {
     "utf8"
   );
   await fs.promises.writeFile(
+    path.join(dir, "src", "healthy.js"),
+    "export function greet(name) {\n  return `hi ${name}`;\n}\n",
+    "utf8"
+  );
+  await fs.promises.writeFile(
     path.join(dir, "test", "add.test.js"),
     `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "../src/add.js";\ntest("add", () => assert.equal(add(2, 3), 5));\n`,
+    "utf8"
+  );
+  await fs.promises.writeFile(
+    path.join(dir, "test", "healthy.test.js"),
+    `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { greet } from "../src/healthy.js";\ntest("greet", () => assert.equal(greet("world"), "hi world"));\n`,
     "utf8"
   );
   await runGit(["init", "-b", "main"], { cwd: dir });
@@ -85,15 +95,43 @@ test("verifyWorktree blocks .env, test-file case variants, untracked policy viol
 
     await resetTaskWorktree(dir, baseSha);
 
-    // 6. Minimal valid fix passes
+    // 6. Regression failure: target test passes, but a baseline-passing test newly fails
     await fs.promises.writeFile(
       path.join(dir, "src", "add.js"),
       "export function add(a, b) {\n  return a + b;\n}\n",
       "utf8"
     );
-    res = await verifyWorktree({ worktreePath: dir });
+    await fs.promises.writeFile(
+      path.join(dir, "src", "healthy.js"),
+      "export function greet() {\n  return 'broken';\n}\n",
+      "utf8"
+    );
+    res = await verifyWorktree({
+      worktreePath: dir,
+      task: { testFile: "test/add.test.js" },
+      baselinePassingTests: ["test/healthy.test.js"]
+    });
+    assert.equal(res.passed, false);
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.regressionPassed, false);
+    assert.ok(res.policyViolations.some((v) => v.includes("Regression failure")));
+
+    await resetTaskWorktree(dir, baseSha);
+
+    // 7. Minimal valid fix passes both target test and baseline regression check
+    await fs.promises.writeFile(
+      path.join(dir, "src", "add.js"),
+      "export function add(a, b) {\n  return a + b;\n}\n",
+      "utf8"
+    );
+    res = await verifyWorktree({
+      worktreePath: dir,
+      task: { testFile: "test/add.test.js" },
+      baselinePassingTests: ["test/healthy.test.js"]
+    });
     assert.equal(res.passed, true);
     assert.equal(res.exitCode, 0);
+    assert.equal(res.regressionPassed, true);
     assert.deepEqual(res.policyViolations, []);
     assert.deepEqual(res.changedFiles, ["src/add.js"]);
   } finally {
