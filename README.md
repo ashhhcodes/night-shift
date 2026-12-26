@@ -129,6 +129,21 @@ npm run eval -- --worker mock --label mock-adversarial
 node src/index.js --target "D:\path\to\repo" --sources local_test,github_issue,sonarqube --dry-run
 ```
 
+### Local Control Tower UI (`npm run ui`)
+
+Night Shift includes a zero-dependency, 100% offline **read-only Control Tower dashboard** bound strictly to `127.0.0.1:4173`:
+
+```powershell
+# Launch local Control Tower (defaults to TARGET_REPO_PATH or D:\nightshift\sandbox-target)
+npm run ui
+
+# Custom port / target repo
+node src/ui/server.js --port 4174 --target "D:\path\to\repo"
+```
+
+- **4 tabs:** Overview (KPIs, separate `Run Tokens` vs `Cumulative Tokens`, Morning Report), Traces & Crash Recovery (per-task lifecycle pipelines + filterable JSONL events), 15-Task Eval Explorer (Live vs Mock separated, Visible vs Hidden holdout gap + honesty notes), and Read-Only Diff Inspector (`nightshift/*` branches only).
+- **Security by design:** Strict CSP (`default-src 'self'`), zero external CDNs or fonts, path traversal blocks, secret redaction guard, no merge/delete/push routes, and an SSE dry-run scanner locked to `--dry-run` only (`0` API tokens).
+
 ### Live Gemini Maintenance Run
 
 Copy [.env.example](.env.example) to `.env` (gitignored) and set `GOOGLE_API_KEY`:
