@@ -5,6 +5,7 @@
   "scripts": {
     "start": "node src/index.js",
     "test": "node --test tests/*.test.js",
+    "eval": "node evals/run-eval.js",
     "quickstart": "tsx quickstart.ts",
     "typecheck": "tsc --noEmit",
     "validate": "omega validate --spec omega.agent.json --json",
