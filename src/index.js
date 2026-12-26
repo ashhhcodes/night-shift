@@ -84,6 +84,7 @@ export function parseCliArgs(argv) {
     sources: null,
     resume: false,
     maxTasks: null,
+    maxAttempts: null,
     dryRun: false,
     publishPrs: false,
     dryRunPr: false,
@@ -104,6 +105,8 @@ export function parseCliArgs(argv) {
       opts.resume = true;
     } else if (arg === "--max-tasks" && argv[i + 1]) {
       opts.maxTasks = Number.parseInt(argv[++i], 10);
+    } else if (arg === "--max-attempts" && argv[i + 1]) {
+      opts.maxAttempts = Number.parseInt(argv[++i], 10);
     } else if (arg === "--dry-run") {
       opts.dryRun = true;
     } else if (arg === "--publish-prs") {
@@ -191,6 +194,13 @@ export async function runNightShift(rawOptions = {}) {
     String(process.env.PUBLISH_PRS || "").toLowerCase() === "true";
   const dryRunPr = Boolean(rawOptions.dryRunPr);
   const cycleLimit = Number.parseInt(process.env.CYCLE_LIMIT || "", 10) || DEFAULT_POLICY.maxAttempts;
+  const maxAttempts = Math.max(
+    1,
+    Number.parseInt(rawOptions.maxAttempts ?? process.env.MAX_ATTEMPTS ?? "", 10) ||
+      DEFAULT_POLICY.maxAttempts
+  );
+  const scanEnv = rawOptions.env || process.env;
+  const scanFetchImpl = rawOptions.fetchImpl || fetch;
 
   const stateDir = path.resolve(rawOptions.stateDir || path.resolve("runs"));
   const reportPath = rawOptions.reportPath
@@ -201,10 +211,12 @@ export async function runNightShift(rawOptions = {}) {
 
   const repoInfo = await inspectTargetRepo(targetRepo);
   const repoId = path.basename(repoInfo.repoPath).toLowerCase();
-  const worker = createWorker(workerName, { workerDelayMs: rawOptions.workerDelayMs || 0 });
+  const worker =
+    rawOptions.workerAdapter ||
+    createWorker(workerName, { workerDelayMs: rawOptions.workerDelayMs || 0 });
   const cycleDetector = new CycleDetector({
     maxRepeats: 2,
-    maxAttempts: Math.max(DEFAULT_POLICY.maxAttempts, cycleLimit)
+    maxAttempts: Math.max(maxAttempts, cycleLimit)
   });
 
   const checkpoint = new CheckpointStore(stateDir);
@@ -270,7 +282,9 @@ export async function runNightShift(rawOptions = {}) {
 
     const scanResult = await scanAll({
       targetRepo: repoInfo.repoPath,
-      sources
+      sources,
+      env: scanEnv,
+      fetchImpl: scanFetchImpl
     });
     await trace.append({
       step: "scan_completed",
@@ -402,8 +416,10 @@ export async function runNightShift(rawOptions = {}) {
       let finalReason = "";
       let finalSummary = "";
       let attemptsUsed = 0;
+      let cycleStopped = false;
+      let cycleCode = null;
 
-      for (let attempt = 1; attempt <= DEFAULT_POLICY.maxAttempts; attempt++) {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         attemptsUsed = attempt;
         if (attempt > 1) {
           await resetTaskWorktree(worktreePath, repoInfo.baseCommitSha);
@@ -542,6 +558,8 @@ export async function runNightShift(rawOptions = {}) {
 
         if (cycleCheck.stop) {
           finalReason = cycleCheck.reason;
+          cycleStopped = true;
+          cycleCode = cycleCheck.code;
           currentState = assertTransition(currentState, TaskState.ESCALATED);
           await cleanupTaskWorktree({
             targetRepo: repoInfo.repoPath,
@@ -572,7 +590,7 @@ export async function runNightShift(rawOptions = {}) {
           violationsKey.length > 0 && violationsKey === prevViolationsKey;
         prevViolationsKey = violationsKey;
 
-        const canRetry = attempt < DEFAULT_POLICY.maxAttempts && !repeatedPolicyViolation;
+        const canRetry = attempt < maxAttempts && !repeatedPolicyViolation;
         if (!canRetry) {
           finalReason = verification.reason || "Verification failed";
           currentState = assertTransition(currentState, TaskState.ROLLED_BACK);
@@ -612,6 +630,8 @@ export async function runNightShift(rawOptions = {}) {
         cumulativeTokens,
         tokens: runTokens,
         verification: lastVerification,
+        cycleStopped,
+        cycleCode,
         pr: null,
         summary: finalSummary,
         reason: finalReason
@@ -704,6 +724,8 @@ export async function runNightShift(rawOptions = {}) {
     process.removeListener("SIGTERM", onSignal);
   }
 }
+
+export const runOrchestrator = runNightShift;
 
 const isMainModule =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
