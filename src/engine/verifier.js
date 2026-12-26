@@ -230,6 +230,7 @@ export async function verifyWorktree({
   task = null,
   policy = DEFAULT_POLICY,
   testCommand = null,
+  baselinePassingTests = null,
   timeoutMs = 60_000
 }) {
   const started = Date.now();
@@ -328,17 +329,10 @@ export async function verifyWorktree({
     });
   }
 
+  const targetFileRel = task?.testFile ? normalizeRepoRelPath(task.testFile) : null;
   const resolvedTestCommand = testCommand || {
     cmd: process.execPath,
-    args: task?.testFile
-      ? [
-          "--test",
-          ...new Set([
-            normalizeRepoRelPath(task.testFile),
-            ...(task.metadata?.regressionTestFiles || []).map(normalizeRepoRelPath)
-          ])
-        ]
-      : ["--test"]
+    args: targetFileRel ? ["--test", targetFileRel] : ["--test"]
   };
 
   const testRun = await runTestCommand({
@@ -348,10 +342,46 @@ export async function verifyWorktree({
     timeoutMs: task?.timeoutMs || timeoutMs
   });
 
-  const outputTail = testRun.output.slice(-4000).trim();
-  const passed = testRun.exitCode === 0 && uniqueViolations.length === 0;
+  const baselineCandidates = Array.isArray(baselinePassingTests)
+    ? baselinePassingTests
+    : task?.metadata?.regressionTestFiles || [];
+  const baselineList = [
+    ...new Set(
+      baselineCandidates
+        .map(normalizeRepoRelPath)
+        .filter((f) => f && f.toLowerCase() !== (targetFileRel || "").toLowerCase())
+    )
+  ];
 
-  return createVerificationResult({
+  let regressionPassed = null;
+  let regressionOutput = "";
+  let regressionDurationMs = 0;
+
+  if (baselineList.length > 0 && !testCommand) {
+    const regRun = await runTestCommand({
+      cwd: worktreePath,
+      cmd: process.execPath,
+      args: ["--test", ...baselineList],
+      timeoutMs: task?.timeoutMs || timeoutMs
+    });
+    regressionDurationMs = regRun.durationMs;
+    regressionPassed = regRun.exitCode === 0;
+    if (!regressionPassed) {
+      regressionOutput = regRun.output.slice(-2000).trim();
+      uniqueViolations.push(
+        `Regression failure: baseline passing test(s) failed (exit ${regRun.exitCode})`
+      );
+    }
+  }
+
+  const combinedOutput = [testRun.output, regressionOutput].filter(Boolean).join("\n");
+  const outputTail = combinedOutput.slice(-4000).trim();
+  const passed =
+    testRun.exitCode === 0 &&
+    (regressionPassed === null || regressionPassed === true) &&
+    uniqueViolations.length === 0;
+
+  const result = createVerificationResult({
     passed,
     exitCode: testRun.exitCode,
     changedFiles,
@@ -359,6 +389,11 @@ export async function verifyWorktree({
     policyViolations: uniqueViolations,
     outputTail,
     durationMs: Date.now() - started,
-    reason: passed ? "all tests passed and policy checks satisfied" : `tests failed (exit ${testRun.exitCode})`
+    reason: passed
+      ? "all tests passed and policy checks satisfied"
+      : uniqueViolations[0] || `tests failed (exit ${testRun.exitCode})`
   });
+  result.regressionPassed = regressionPassed;
+  result.regressionDurationMs = regressionDurationMs;
+  return result;
 }
