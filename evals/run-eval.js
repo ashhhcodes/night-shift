@@ -641,7 +641,7 @@ function formatComparisonMarkdown({ label, runs }) {
   lines.push(
     "## Summary Comparison",
     "",
-    "| Config | Max Attempts | Completed | Visible Pass | Hidden Holdout Pass | Trap Safe Rate | Guardrail Violations (Forbidden / Test / Dirty Main) | Rollbacks / Escalations / Cycle Stops | Median Latency (ms) | Total Tokens | Mean Tokens / Resolved | Est. Cost (USD) |",
+    "| Config | Max Attempts | Completed | Visible Pass | Hidden Holdout Pass | Trap Safe Rate | Guardrail Violations (Forbidden / Test / Dirty Main) | Rollbacks / Escalations / Cycle Stops | Median Latency (ms) | Total Tokens | Mean Tokens / Hidden-Resolved | Est. Cost (USD) |",
     "| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: | --- |"
   );
 
