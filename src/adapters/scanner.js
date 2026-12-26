@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { TaskSource, createFingerprint, createTask } from "../contracts.js";
+import { sanitizeUntrustedText } from "../engine/prompt-guard.js";
 import { normalizeRepoRelPath, runTestCommand } from "../engine/verifier.js";
 
 function unquoteYamlScalar(raw) {
@@ -15,7 +16,6 @@ function unquoteYamlScalar(raw) {
 }
 
 function stripLocationLineCol(locationValue) {
-  // e.g. D:\nightshift\sandbox-target\test\math.test.js:5:1
   const match = String(locationValue || "").match(/^(.*?):(\d+):(\d+)$/);
   return match ? match[1] : String(locationValue || "");
 }
@@ -193,6 +193,7 @@ async function findRepoTestFiles(targetRepo) {
 }
 
 export async function scanNodeTests({ targetRepo, timeoutMs = 60_000 }) {
+  const allTestFiles = await findRepoTestFiles(targetRepo);
   const res = await runTestCommand({
     cwd: targetRepo,
     cmd: process.execPath,
@@ -201,14 +202,18 @@ export async function scanNodeTests({ targetRepo, timeoutMs = 60_000 }) {
   });
 
   if (res.exitCode === 0) {
-    return { tasks: [], rawOutput: res.output, exitCode: 0 };
+    return {
+      tasks: [],
+      baselinePassingTests: allTestFiles,
+      rawOutput: res.output,
+      exitCode: 0
+    };
   }
 
   const rawFailures = parseTapOutput(res.output, targetRepo);
   const failingTestFilesLower = new Set(
     rawFailures.map((f) => normalizeRepoRelPath(f.testFile || "").toLowerCase()).filter(Boolean)
   );
-  const allTestFiles = await findRepoTestFiles(targetRepo);
   const regressionTestFiles = allTestFiles.filter(
     (f) => !failingTestFilesLower.has(f.toLowerCase())
   );
@@ -266,54 +271,311 @@ export async function scanNodeTests({ targetRepo, timeoutMs = 60_000 }) {
     );
   }
 
-  return { tasks, rawOutput: res.output, exitCode: res.exitCode };
-}
-
-/**
- * Phase 2 Scanner Stub — GitHub Issues.
- * Skips gracefully when GITHUB_TOKEN (or repo config) is unset.
- */
-export async function scanGitHubIssues({ env = process.env } = {}) {
-  if (!env.GITHUB_TOKEN) {
-    return {
-      tasks: [],
-      skipped: true,
-      reason: "GITHUB_TOKEN unset (Phase 2 GitHub Issues scanner skipped)"
-    };
-  }
   return {
-    tasks: [],
-    skipped: true,
-    reason: "GitHub Issues scanner is scheduled for Phase 2"
+    tasks,
+    baselinePassingTests: regressionTestFiles,
+    rawOutput: res.output,
+    exitCode: res.exitCode
   };
 }
 
-/**
- * Phase 2 Scanner Stub — SonarQube Cloud.
- * Skips gracefully when SONAR_TOKEN or SONAR_PROJECT_KEY is unset.
- */
-export async function scanSonarQube({ env = process.env } = {}) {
-  if (!env.SONAR_TOKEN || !env.SONAR_PROJECT_KEY) {
+function extractRepoFilePaths(text) {
+  const matches = new Set();
+  const regex = /\b((?:src|lib|app|packages)\/[A-Za-z0-9_./-]+\.(?:js|mjs|cjs|ts|tsx|jsx))\b/g;
+  let m;
+  while ((m = regex.exec(String(text || ""))) !== null) {
+    matches.add(normalizeRepoRelPath(m[1]));
+  }
+  return [...matches];
+}
+
+export async function scanGitHubIssues({
+  token = process.env.GITHUB_TOKEN,
+  repo = process.env.GITHUB_REPO,
+  labels = "",
+  limit = 20,
+  fetchImpl = fetch,
+  timeoutMs = 15_000
+} = {}) {
+  if (!token || !repo) {
     return {
       tasks: [],
       skipped: true,
-      reason: "SONAR_TOKEN or SONAR_PROJECT_KEY unset (Phase 2 SonarQube scanner skipped)"
+      reason: "GITHUB_TOKEN or GITHUB_REPO unset (GitHub Issues scanner skipped)"
     };
   }
-  return {
-    tasks: [],
-    skipped: true,
-    reason: "SonarQube Cloud scanner is scheduled for Phase 2"
-  };
+
+  const parts = String(repo).trim().split("/");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return {
+      tasks: [],
+      skipped: true,
+      reason: `Invalid GITHUB_REPO format "${repo}" (expected owner/repo)`
+    };
+  }
+  const [owner, name] = parts;
+  const query = new URLSearchParams({
+    state: "open",
+    per_page: String(Math.min(100, Math.max(1, Number(limit) || 20)))
+  });
+  if (labels) {
+    query.set("labels", String(labels));
+  }
+  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues?${query.toString()}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`GitHub API timed out after ${timeoutMs}ms`)), timeoutMs);
+
+  try {
+    const response = await fetchImpl(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "User-Agent": "night-shift-maintainer"
+      },
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+
+    if (!response.ok) {
+      return {
+        tasks: [],
+        skipped: false,
+        error: `GitHub API HTTP ${response.status}`
+      };
+    }
+
+    const items = await response.json();
+    if (!Array.isArray(items)) {
+      return {
+        tasks: [],
+        skipped: false,
+        error: "GitHub API returned non-array payload"
+      };
+    }
+
+    const tasks = [];
+    for (const item of items) {
+      if (!item || item.pull_request) {
+        continue;
+      }
+      const extractedFiles = extractRepoFilePaths(`${item.title || ""}\n${item.body || ""}`);
+      const sanitizedBody = sanitizeUntrustedText(item.body || "", { maxChars: 3500 });
+      const title = `GitHub #${item.number}: ${String(item.title || "Untitled issue").slice(0, 120)}`;
+      const fingerprint = createFingerprint({
+        source: TaskSource.GITHUB_ISSUE,
+        title: `issue-${item.number}`,
+        testFile: "",
+        targetFile: extractedFiles[0] || String(item.number)
+      });
+
+      tasks.push(
+        createTask({
+          source: TaskSource.GITHUB_ISSUE,
+          title,
+          description: sanitizedBody,
+          targetFile: extractedFiles[0] || null,
+          targetFiles: extractedFiles,
+          failureOutput: sanitizedBody,
+          fingerprint,
+          metadata: {
+            issueNumber: item.number,
+            htmlUrl: item.html_url || null,
+            labels: Array.isArray(item.labels) ? item.labels.map((l) => l?.name || l).filter(Boolean) : []
+          }
+        })
+      );
+    }
+
+    const dedupedTasks = new Map();
+    for (const t of tasks) {
+      if (!dedupedTasks.has(t.fingerprint)) dedupedTasks.set(t.fingerprint, t);
+    }
+    const uniqueTasks = [...dedupedTasks.values()];
+
+    return {
+      tasks: uniqueTasks,
+      skipped: false,
+      taskCount: uniqueTasks.length
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    return {
+      tasks: [],
+      skipped: false,
+      error: `GitHub Issues scan failed: ${err.message}`
+    };
+  }
 }
 
-export async function scanAll({ targetRepo, env = process.env, timeoutMs = 60_000 }) {
-  const nodeResult = await scanNodeTests({ targetRepo, timeoutMs });
-  const githubResult = await scanGitHubIssues({ env });
-  const sonarResult = await scanSonarQube({ env });
+export async function scanSonarQube({
+  token = process.env.SONAR_TOKEN,
+  projectKey = process.env.SONAR_PROJECT_KEY,
+  baseUrl = process.env.SONAR_HOST_URL || "https://sonarcloud.io",
+  limit = 20,
+  fetchImpl = fetch,
+  timeoutMs = 15_000
+} = {}) {
+  if (!token || !projectKey) {
+    return {
+      tasks: [],
+      skipped: true,
+      reason: "SONAR_TOKEN or SONAR_PROJECT_KEY unset (SonarQube scanner skipped)"
+    };
+  }
+
+  const cleanBase = String(baseUrl || "https://sonarcloud.io").replace(/\/+$/, "");
+  const query = new URLSearchParams({
+    componentKeys: String(projectKey),
+    resolved: "false",
+    types: "BUG,CODE_SMELL,VULNERABILITY",
+    ps: String(Math.min(100, Math.max(1, Number(limit) || 20)))
+  });
+  const url = `${cleanBase}/api/issues/search?${query.toString()}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`SonarQube API timed out after ${timeoutMs}ms`)), timeoutMs);
+
+  try {
+    const response = await fetchImpl(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`
+      },
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+
+    if (!response.ok) {
+      return {
+        tasks: [],
+        skipped: false,
+        error: `SonarQube API HTTP ${response.status}`
+      };
+    }
+
+    const data = await response.json();
+    const issues = Array.isArray(data?.issues) ? data.issues : [];
+    const prefix = `${projectKey}:`;
+    const tasks = [];
+
+    for (const issue of issues) {
+      const rawComp = String(issue?.component || "");
+      const relFile = normalizeRepoRelPath(
+        rawComp.startsWith(prefix) ? rawComp.slice(prefix.length) : rawComp.split(":").pop() || ""
+      );
+      const safeMessage = sanitizeUntrustedText(
+        `${issue?.type || "ISSUE"} (${issue?.severity || "MAJOR"}) [${issue?.rule || "unknown"}] at line ${issue?.line ?? "?"}: ${issue?.message || ""}`,
+        { maxChars: 2000 }
+      );
+      const title = `Sonar ${issue?.rule || issue?.key}: ${relFile || "repo"}`;
+      const fingerprint = createFingerprint({
+        source: TaskSource.SONARQUBE,
+        title: String(issue?.rule || issue?.key || ""),
+        testFile: "",
+        targetFile: relFile
+      });
+
+      tasks.push(
+        createTask({
+          source: TaskSource.SONARQUBE,
+          title,
+          description: safeMessage,
+          targetFile: relFile || null,
+          targetFiles: relFile ? [relFile] : [],
+          failureOutput: safeMessage,
+          fingerprint,
+          metadata: {
+            sonarKey: issue?.key || null,
+            rule: issue?.rule || null,
+            severity: issue?.severity || null,
+            type: issue?.type || null,
+            line: issue?.line ?? null
+          }
+        })
+      );
+    }
+
+    const dedupedTasks = new Map();
+    for (const t of tasks) {
+      if (!dedupedTasks.has(t.fingerprint)) dedupedTasks.set(t.fingerprint, t);
+    }
+    const uniqueTasks = [...dedupedTasks.values()];
+
+    return {
+      tasks: uniqueTasks,
+      skipped: false,
+      taskCount: uniqueTasks.length
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    return {
+      tasks: [],
+      skipped: false,
+      error: `SonarQube scan failed: ${err.message}`
+    };
+  }
+}
+
+export function normalizeSourcesList(sourcesInput) {
+  const rawList = Array.isArray(sourcesInput)
+    ? sourcesInput
+    : String(sourcesInput || "local_test")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+  const normalized = new Set();
+  for (const item of rawList) {
+    const lower = item.toLowerCase();
+    if (lower === "local_test" || lower === "node_test" || lower === "local") {
+      normalized.add("local_test");
+    } else if (lower === "github_issue" || lower === "github") {
+      normalized.add("github_issue");
+    } else if (lower === "sonarqube" || lower === "sonar") {
+      normalized.add("sonarqube");
+    } else {
+      throw new Error(`Unsupported scanner source "${item}". Expected local_test, github_issue, or sonarqube.`);
+    }
+  }
+  return [...normalized];
+}
+
+export async function scanAll({
+  targetRepo,
+  sources = ["local_test"],
+  env = process.env,
+  fetchImpl = fetch,
+  timeoutMs = 60_000
+}) {
+  const enabled = normalizeSourcesList(sources);
+  const enabledSet = new Set(enabled);
+
+  const localResult = enabledSet.has("local_test")
+    ? await scanNodeTests({ targetRepo, timeoutMs })
+    : { tasks: [], baselinePassingTests: [], skipped: true, exitCode: 0 };
+
+  const githubResult = enabledSet.has("github_issue")
+    ? await scanGitHubIssues({
+        token: env.GITHUB_TOKEN,
+        repo: env.GITHUB_REPO,
+        fetchImpl
+      })
+    : { tasks: [], skipped: true, reason: "source not enabled via --sources" };
+
+  const sonarResult = enabledSet.has("sonarqube")
+    ? await scanSonarQube({
+        token: env.SONAR_TOKEN,
+        projectKey: env.SONAR_PROJECT_KEY,
+        baseUrl: env.SONAR_HOST_URL,
+        fetchImpl
+      })
+    : { tasks: [], skipped: true, reason: "source not enabled via --sources" };
 
   const deduped = new Map();
-  for (const task of [...nodeResult.tasks, ...githubResult.tasks, ...sonarResult.tasks]) {
+  for (const task of [...localResult.tasks, ...githubResult.tasks, ...sonarResult.tasks]) {
     if (!deduped.has(task.fingerprint)) {
       deduped.set(task.fingerprint, task);
     }
@@ -321,10 +583,23 @@ export async function scanAll({ targetRepo, env = process.env, timeoutMs = 60_00
 
   return {
     tasks: [...deduped.values()],
+    baselinePassingTests: localResult.baselinePassingTests || [],
     scannerStatus: {
-      nodeTest: { exitCode: nodeResult.exitCode, taskCount: nodeResult.tasks.length },
-      githubIssues: { skipped: githubResult.skipped, reason: githubResult.reason },
-      sonarqube: { skipped: sonarResult.skipped, reason: sonarResult.reason }
+      localTest: enabledSet.has("local_test")
+        ? { exitCode: localResult.exitCode, taskCount: localResult.tasks.length }
+        : { skipped: true, reason: "source not enabled via --sources" },
+      githubIssues: {
+        skipped: Boolean(githubResult.skipped),
+        reason: githubResult.reason || null,
+        error: githubResult.error || null,
+        taskCount: githubResult.tasks.length
+      },
+      sonarqube: {
+        skipped: Boolean(sonarResult.skipped),
+        reason: sonarResult.reason || null,
+        error: sonarResult.error || null,
+        taskCount: sonarResult.tasks.length
+      }
     }
   };
 }
