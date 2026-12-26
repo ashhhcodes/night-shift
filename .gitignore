@@ -6,3 +6,4 @@
 .worktrees/
 runs/
 reports/
+evals/results/tmp-*
